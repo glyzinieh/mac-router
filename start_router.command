@@ -23,7 +23,7 @@ cleanup() {
     fi
     sudo pfctl -d 2>/dev/null
     sudo sysctl -w net.inet.ip.forwarding=0 > /dev/null
-    sudo rm -f "$DNSMASQ_CONF" "$DNSMASQ_PID_FILE" "$DNSMASQ_LOG" "$DNSMASQ_LEASE_FILE" 2>/dev/null
+    sudo rm -f "$DNSMASQ_CONF" "$DNSMASQ_PID_FILE" "$DNSMASQ_LOG" "$DNSMASQ_LEASE_FILE" "/etc/pf.nat.conf" 2>/dev/null
     echo "ルーターおよびDHCPサーバーを停止しました。"
     exit 0
 }
@@ -33,7 +33,6 @@ trap cleanup SIGINT SIGTERM EXIT
 echo "[1] 利用可能なネットワークポート一覧:"
 echo "------------------------------------------"
 
-# ポート名とデバイスIDを配列に格納（macOS互換の読み込み方式）
 ports=()
 names=()
 idx=1
@@ -84,15 +83,16 @@ LAN_IP="$LAN_SUBNET.1"
 DHCP_START="$LAN_SUBNET.2"
 DHCP_END="$LAN_SUBNET.254"
 
-# 4. 上流DNSの自動検出
+# 4. 上流DNSの自動検出（修正箇所）
 echo ""
 echo "上流のDNSアドレスを取得中..."
-WAN_DNS_RAW=$(scutil --dns | awk '/scoped DNS configuration/{flag=1} flag; /nameserver/ {if(flag) print $3}' | grep -v '^127\.' | head -n 2)
+# scopedの条件を外し、IPv4アドレスだけを素直に抽出する
+WAN_DNS_RAW=$(scutil --dns | awk '/nameserver/ {print $3}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -n 2)
 
 DNSMASQ_DNS_SERVERS=""
 if [ -z "$WAN_DNS_RAW" ]; then
     DNSMASQ_DNS_SERVERS="8.8.8.8,1.1.1.1"
-    echo "⚠️ 上流DNSが取得できなかったため、パブリックDNS (8.8.8.8) を使用します。"
+    echo "⚠️ 上流DNSが取得できなかったため、パブリックDNS (8.8.8.8, 1.1.1.1) を使用します。"
 else
     echo "✅ 上流DNS検出成功:"
     for dns in $WAN_DNS_RAW; do
@@ -104,13 +104,19 @@ else
     done
 fi
 
-# 5. NAT & IP Forwarding の有効化
+# 5. NAT & IP Forwarding の有効化（修正箇所）
 echo ""
 echo "ネットワーク転送とNATを設定中..."
 sudo sysctl -w net.inet.ip.forwarding=1 > /dev/null
 sudo ifconfig "$LAN_IF" "$LAN_IP" netmask 255.255.255.0 up
+sleep 1 # IPアドレスが完全にインターフェースに割り当てられるのを少し待つ
 
-echo "nat on $WAN_IF from $LAN_IF:network to any -> ($WAN_IF)" | sudo tee /etc/pf.nat.conf > /dev/null
+# natルールだけでなく「pass all (全通信許可)」を追加
+cat <<EOF | sudo tee /etc/pf.nat.conf > /dev/null
+nat on $WAN_IF from $LAN_SUBNET.0/24 to any -> ($WAN_IF)
+pass all
+EOF
+
 sudo pfctl -d 2>/dev/null
 sudo pfctl -F all > /dev/null 2>&1
 sudo pfctl -f /etc/pf.nat.conf -e > /dev/null 2>&1
@@ -136,7 +142,6 @@ dhcp-leasefile=${DNSMASQ_LEASE_FILE}
 log-dhcp
 EOF
 
-# 前回の異常終了で残った、このルーター専用のdnsmasqを停止します。
 if [ -f "$DNSMASQ_PID_FILE" ]; then
     OLD_DNSMASQ_PID=$(sudo cat "$DNSMASQ_PID_FILE" 2>/dev/null)
     if [ -n "$OLD_DNSMASQ_PID" ] && sudo kill -0 "$OLD_DNSMASQ_PID" 2>/dev/null; then
@@ -164,7 +169,7 @@ echo "  上流 (WAN) : $WAN_NAME ($WAN_IF)"
 echo "  下流 (LAN) : $LAN_NAME ($LAN_IF)"
 echo "  Gateway IP : $LAN_IP"
 echo "  DHCP Range : $DHCP_START 〜 $DHCP_END"
-echo "  DHCP Server: dnsmasq"
+echo "  DNS Servers: $DNSMASQ_DNS_SERVERS"
 echo "=========================================="
 echo ""
 read -r -p "Enterキーを押すと停止します..."
